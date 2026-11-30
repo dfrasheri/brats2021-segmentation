@@ -19,6 +19,25 @@ between methods rather than between amounts of compute.
 
 ## Results
 
+### Cross-validated study (all 1,251 patients, 2,000-iteration schedule)
+
+5 folds × 3 training seeds per model, 60 runs. Every patient is scored only by a model that never trained on them (out-of-fold), then averaged over seeds. Dice is the mean over patients; **± is the spread between the three seeds** (the error bar the pilot below lacks). HD95 is the median over patients, in voxels.
+
+| Model | Dice WT | Dice TC | Dice ET | HD95 WT | ET failed (Dice < 0.5) |
+|---|---|---|---|---|---|
+| nnU-Net-style U-Net | **0.900 ± 0.004** | **0.850 ± 0.005** | **0.796 ± 0.007** | **3.5** | 9% |
+| V-Net | 0.896 ± 0.006 | 0.841 ± 0.003 | **0.796 ± 0.001** | 4.1 | 9% |
+| SegResNet (MONAI) | 0.892 ± 0.003 | 0.843 ± 0.006 | 0.773 ± 0.013 | 4.1 | 10% |
+| Baseline U-Net | 0.892 ± 0.001 | 0.789 ± 0.001 | 0.744 ± 0.010 | 4.1 | 12% |
+
+- The baseline is clearly last on tumour core and enhancing tumour (about 0.06 and 0.05 Dice behind), far more than the seed spread. On whole tumour all four models are within 0.008.
+- nnU-Net-style and V-Net tie on enhancing tumour (difference 0.0002); V-Net is slightly behind on the other two regions.
+- p-values are tiny for almost every pair because 1,251 patients make small gaps significant. Read the size of the gap, not the p-value.
+- Enhancing tumour on the smallest third of tumours is the weak spot for every model (Dice 0.69–0.76, against 0.77–0.82 on the largest third).
+- This is the short schedule. Nine of the 60 runs were still improving at 2,000 iterations, so a 20,000-iteration comparison (15 + 20 further runs) is in progress and is **not** in this README yet.
+
+### Single-split pilot (300 patients, one seed)
+
 Held-out test set: **45 patients**, never seen during training or model selection. Dice is mean ± standard deviation **across patients** — it describes case-to-case variability, not a seed-to-seed error bar (one seed per config).
 
 | Model | Params | Dice WT | Dice TC | Dice ET | HD95 WT (vox) | Inference |
@@ -75,6 +94,71 @@ The two strong configs are statistically indistinguishable from each other on th
 **Training loss and validation Dice**
 
 ![Training loss and validation Dice](results/figures/training_curves.png)
+
+---
+
+## Test-time augmentation, ensembling and robustness
+
+These results use the same three checkpoints and the same 45 test patients as the table above, so they
+cost no extra training. The plain single-model rows reproduce that table exactly. Produced by
+`scripts/evaluate_postproc.py` and `scripts/evaluate_robustness.py`. Raw output is in
+`results/postproc_*` and `results/robustness_internal_*`.
+
+### Inference-time improvements
+
+| Variant | Dice WT | Dice TC | Dice ET | HD95 WT |
+|---|---|---|---|---|
+| nnU-Net-style U-Net | 0.893 | 0.821 | 0.793 | 10.7 |
+| + 8-way mirror TTA | 0.897 | 0.826 | 0.808 | 10.2 |
+| Ensemble of all three + TTA | **0.903** | **0.838** | **0.825** | **9.1** |
+
+**TTA** gives a small gain on nearly every patient: +0.004 / +0.005 / +0.015. It is significant on all
+three regions even after Bonferroni correction for the 45 comparisons (Wilcoxon p ≤ 0.0002).
+
+**The ensemble with TTA** roughly doubles the mean gain: +0.010 / +0.017 / +0.032. It is less consistent,
+improving ET on 32 of 45 patients. None of its gains survive the multiple-comparison correction
+(p = 0.006 / 0.41 / 0.012). The bootstrap 95% CI on TC, −0.006 to +0.051, includes zero. With 45 test
+patients this is a promising direction, not an established improvement.
+
+**Suppressing small enhancing-tumour predictions did nothing.** With the threshold tuned on validation
+patients only, the best setting was 0 voxels, i.e. switched off. The trick is often credited with a few
+points of ET Dice, but these models do not produce the scattered false-positive ET it targets.
+
+### Missing MRI sequences
+
+Each sequence was removed from every test patient in turn, either blanked or replaced by the mean of the
+other three. The comparison is against single-pass inference on the full input (no TTA on either side).
+
+| Missing | Δ Dice WT | Δ Dice TC | Δ Dice ET |
+|---|---|---|---|
+| T1ce (blanked) | −0.045 | −0.383 | **−0.645** |
+| T1ce (mean-filled) | −0.027 | −0.339 | −0.485 |
+| FLAIR (blanked) | **−0.319** | −0.108 | −0.074 |
+| FLAIR (mean-filled) | −0.224 | −0.098 | −0.061 |
+| T2 (blanked) | −0.026 | −0.070 | −0.026 |
+| T1 (blanked) | 0.000 | −0.007 | −0.016 |
+| T1 (mean-filled) | −0.013 | −0.134 | −0.187 |
+
+The model has learned the radiology. Enhancing tumour is defined by contrast uptake, and without T1ce
+ET Dice collapses from 0.79 to 0.15. Whole tumour is mostly oedema, which is a FLAIR finding, and
+without FLAIR WT drops by a third. T1 is close to redundant when blanked. Mean-filling T1 does more harm
+than leaving it empty, because an imputed channel that looks like a real scan misleads the model more
+than an obviously missing one. A deployed system should therefore detect a missing sequence and refuse,
+not impute.
+
+### Does the model know when it is wrong?
+
+Per-case uncertainty is taken from the disagreement between the 8 TTA predictions. Its mutual-information
+component correlates strongly with per-patient Dice: Spearman ρ = −0.71 (WT), −0.67 (TC), −0.65 (ET), all
+p < 2×10⁻⁶. Plain predictive entropy does not (ρ ≈ −0.1 to −0.2, not significant), because it is dominated
+by the boundary voxels every tumour has.
+
+![Uncertainty maps for the two worst and two best test cases](results/figures/uncertainty_internal.png)
+
+The two worst cases show this directly. Each has a false second lesion, which is the contralateral
+failure mode described below, and that region lights up in the uncertainty map. The correctly found
+lesions are uncertain only along their edges. This is usable signal for routing a case to a human
+reviewer.
 
 ---
 
@@ -327,7 +411,7 @@ src/
   nifti_io.py                        Raw NIfTI in/out in original space; BraTS 2021 and 2023 naming
   predictor.py                       One end-to-end predictor shared by export, API and MONAILabel
   checkpoint.py                      Checkpoint loading and discovery
-  tracking.py                        Optional MLflow tracking
+  tracking.py                        Optional MLflow tracking (./mlruns file store unless MLFLOW_TRACKING_URI is set)
 scripts/
   build_cache.py                     .nii.gz -> cropped float16 .npy
   train.py                           Training loop (--fold for CV, --mlflow)
@@ -393,35 +477,39 @@ print(f"whole-tumour volume: {(pred > 0).sum() / 1000:.1f} cm3")
 
 ## Limitations
 
-These are the honest boundaries of what was done here.
+These are the honest boundaries of what was done here. The first three apply to the **pilot
+results above** (45 test patients); the 5-fold study described below is designed to remove them
+and is still running, so none of its numbers appear in this README yet.
 
 - **Compute-limited.** ~10 minutes of training per model on 210 patients. Published BraTS results
   come from days of training on the full set. The gap is budget, not method.
-- **One seed per configuration.** No seed-to-seed error bars, so small differences between
-  configurations should not be over-read.
-- **300 of 1,251 patients cached.** The remaining patients are downloaded and verified but unused.
+- **One seed per configuration** in the pilot. No seed-to-seed error bars, so small differences
+  between configurations should not be over-read.
+- **300 of 1,251 patients** were used in the pilot. The cross-validation study uses all 1,251.
 - **No external validation.** Trained and tested within BraTS 2021 only. Performance on data from
   other scanners, protocols or populations is unmeasured, and medical imaging models are known to
   degrade across sites.
-- **Not a clinical tool.** Research code. No regulatory validation of any kind.
+- **Not a clinical tool.** Research code, for research use only (see [Intended use](#intended-use)).
+  No regulatory validation of any kind.
 - **HD95 is undefined** when a region is empty in one mask but not the other; those cases are
   excluded from the HD95 average, and the count of contributing patients is recorded in
   `results/summary.json`.
 
 ## From experiment to study: what is built, what has been run
 
-The code for each step below is written and covered by tests. **None of the GPU-heavy steps has been run
-yet, so no result here comes from them.** The Results section above still describes only the original
-300-patient, single-seed run. Each row gives the command that produces the missing numbers.
+The code for each step below is written and covered by tests. Two of them have been run on the
+original 300-patient split; their results are in the section above. **The rest have not been run,
+and no number in this README comes from them.** Each row gives the command that produces the
+missing numbers.
 
 | Step | Built | Run? | Command |
 |---|---|---|---|
-| Full dataset, 5-fold CV × 3 seeds | `kfold_split`, `--fold`, resumable study runner, seed/fold/patient error bars | No (~56 GPU-h for 5 configs) | `python scripts/build_cache.py --n 1251 && ./scripts/run_cv_study.sh && python scripts/evaluate_cv.py` |
+| Full dataset, 5-fold CV × 3 seeds | `kfold_split`, `--fold`, resumable study runner, seed/fold/patient error bars | **Yes** for the 2,000-iteration schedule (60 runs, table above); 20,000-iteration runs in progress | `python scripts/build_cache.py --n 1251 && ./scripts/run_cv_study.sh && python scripts/evaluate_cv.py` |
 | Official nnU-Net v2 reference | Export, **our exact folds** written to `splits_final.json`, label mapping back, scoring with our metrics | No (~12–24 GPU-h per fold) | `./nnunet/run_nnunet.sh` |
 | SegResNet and Swin-UNETR (MONAI) | Two configs with identical preprocessing and budget | No | `CONFIGS="segresnet swin_unetr" ./scripts/run_cv_study.sh` |
 | Official validation server | Raw NIfTI → original 240×240×155 space and affine, label 4 restored | No (needs your Synapse account) | `python scripts/predict_folder.py --input <val dir> --output submissions/val --checkpoints ... --tta` |
-| TTA, ensembling, ET suppression | 8-way mirror TTA, soft voting, ET threshold tuned on **validation only**, paired Wilcoxon | No (needs the cache rebuilt) | `python scripts/evaluate_postproc.py` |
-| Robustness and uncertainty | Missing-sequence ablation (zero/mean fill), BraTS 2023 naming, entropy and mutual information, uncertainty-vs-Dice correlation | No | `python scripts/evaluate_robustness.py --checkpoint ... [--external-dir ...]` |
+| TTA, ensembling, ET suppression | 8-way mirror TTA, soft voting, ET threshold tuned on **validation only**, paired Wilcoxon | **Yes**, 300-patient split | `python scripts/evaluate_postproc.py` |
+| Robustness and uncertainty | Missing-sequence ablation (zero/mean fill), BraTS 2023 naming, entropy and mutual information, uncertainty-vs-Dice correlation | **Yes** on BraTS 2021; BraTS 2023 not yet | `python scripts/evaluate_robustness.py --checkpoint ... [--external-dir ...]` |
 | MLOps | MLflow (`--mlflow`), FastAPI service, Dockerfile, Cloud Run deploy (auth required), CI image smoke test, [model card](MODEL_CARD.md) | Locally only; not deployed | `docker build -t brats-seg . && PROJECT=... ./deploy/cloudrun.sh` |
 | Clinician in the loop | MONAILabel app for 3D Slicer; versioned fine-tuning on corrected masks with replay | No | see [`monailabel_app/main.py`](monailabel_app/main.py) |
 | Paper | Outline, with every number tied to a result file | Writing waits on results | [`docs/paper_outline.md`](docs/paper_outline.md) |
@@ -436,9 +524,12 @@ Still open: separating the bundled `nnunet_style` ablation into its individual f
 
 ## Data
 
-Baid et al., *The RSNA-ASNR-MICCAI BraTS 2021 Benchmark on Brain Tumor Segmentation and
-Radiogenomic Classification*, arXiv:2107.02314.
-Accessed via the Kaggle mirror `dschettler8845/brats-2021-task1`.
+The BraTS 2021 training data (1,251 patients) is released by the organisers of the BraTS challenge.
+This repository does **not** redistribute it. It was downloaded here from an **unofficial** Kaggle
+mirror (`dschettler8845/brats-2021-task1`), not from the organisers. Check the current licence and
+terms on the official BraTS / TCIA pages before reusing the data, and obtain it from there.
+
+If you use the data, the BraTS organisers ask for all three of these to be cited:
 
 ```bibtex
 @article{baid2021rsna,
@@ -447,8 +538,30 @@ Accessed via the Kaggle mirror `dschettler8845/brats-2021-task1`.
   journal={arXiv preprint arXiv:2107.02314},
   year={2021}
 }
+@article{menze2015multimodal,
+  title={The Multimodal Brain Tumor Image Segmentation Benchmark (BRATS)},
+  author={Menze, Bjoern H. and others},
+  journal={IEEE Transactions on Medical Imaging},
+  volume={34}, number={10}, pages={1993--2024}, year={2015}
+}
+@article{bakas2017advancing,
+  title={Advancing The Cancer Genome Atlas glioma MRI collections with expert segmentation labels and radiomic features},
+  author={Bakas, Spyridon and others},
+  journal={Scientific Data},
+  volume={4}, pages={170117}, year={2017}
+}
 ```
+
+## Intended use
+
+**Research use only.** This is not a medical device, has no regulatory clearance or approval, and
+must not be used for diagnosis, treatment decisions or any other clinical purpose. Putting a
+clinical intended purpose on it would make it a regulated medical device (EU MDR, Swiss MedDO).
+See [docs/commercial-use.md](docs/commercial-use.md) for what can and cannot be done with the
+code, data and weights.
 
 ## License
 
-MIT
+The **code** is MIT-licensed (see [LICENSE](LICENSE)). Trained **model weights** are not part of
+that grant: they are derived from the BraTS data and are not committed here. Treat any weights as
+research-only unless the data licence you obtained explicitly allows more.
