@@ -36,7 +36,7 @@ WEIGHT_DECAY = 1e-5
 GRADIENT_CLIP = 12.0
 WARMUP_ITERS = 100
 VAL_EVERY = 250
-VAL_PATIENTS = 10              # subset of val split used for in-training monitoring
+VAL_PATIENTS = 25              # subset of val split used for in-training monitoring
 FG_PATCH_PROB = 0.5            # fraction of patches centred on tumour
 
 # ---- Inference ---------------------------------------------------------

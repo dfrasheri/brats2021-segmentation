@@ -286,3 +286,113 @@ def test_monai_models_output_shape(name):
     with torch.no_grad():
         out = m(torch.zeros(1, 4, 64, 64, 64))
     assert out.shape == (1, 4, 64, 64, 64)
+
+
+# ---- split stability: independent of what the cache holds ----------------------
+
+@pytest.fixture
+def fake_manifest(tmp_path, monkeypatch):
+    import pandas as pd
+    import src.data as data
+    ids = [f"BraTS2021_{i:05d}" for i in range(400)]
+    csv = tmp_path / "manifest.csv"
+    pd.DataFrame({"case_id": ids, "complete": True}).to_csv(csv, index=False)
+    monkeypatch.setattr(data, "MANIFEST_CSV", csv)
+    monkeypatch.setattr(data, "RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setattr(data, "CACHE_DIR", tmp_path / "empty_cache")
+    return data, ids
+
+
+def test_default_split_uses_manifest_subset_not_cache(fake_manifest):
+    data, ids = fake_manifest
+    tr, va, te = data.split_cases()
+    assert len(tr) + len(va) + len(te) == 300          # SUBSET_SIZE, with an empty cache
+    assert set(tr + va + te) <= set(ids)
+
+
+def test_default_kfold_covers_every_manifest_patient(fake_manifest):
+    data, ids = fake_manifest
+    tests = [c for f in range(5) for c in data.kfold_split(fold=f, n_folds=5)[2]]
+    assert sorted(tests) == sorted(ids)
+
+
+def test_split_refuses_to_drift_from_reported_test_set(fake_manifest):
+    import pandas as pd
+    data, _ = fake_manifest
+    (data.RESULTS_DIR).mkdir()
+    pd.DataFrame({"case_id": ["BraTS2021_99999"]}).to_csv(data.RESULTS_DIR / "metrics_per_case.csv")
+    with pytest.raises(RuntimeError, match="differs"):
+        data.split_cases()
+    _, _, te = data.split_cases(case_ids=[f"x{i}" for i in range(20)])   # explicit ids: no check
+    assert te
+
+
+# ---- study runner bookkeeping -------------------------------------------------
+
+def test_run_names_round_trip():
+    import importlib, sys
+    sys.path.insert(0, "scripts")
+    runner, status = importlib.import_module("study_runner"), importlib.import_module("study_status")
+    jobs = runner.queue(["A", "B", "C"])
+    assert len(jobs) == 60 + 15 + 20
+    assert len({j["run"] for j in jobs}) == len(jobs)             # no run name collides
+    for j in jobs:
+        meta = status.parse_run(j["run"])
+        assert (meta["config"], meta["fold"], meta["seed"]) == (j["config"], j["fold"], j["seed"])
+        assert meta["schedule"] == ("L2k" if j["iters"] == 2000 else "L20k")
+
+
+def test_stage_a_is_seed_then_fold_then_config():
+    import importlib, sys
+    sys.path.insert(0, "scripts")
+    jobs = importlib.import_module("study_runner").queue(["A"])
+    first_block = jobs[:4]
+    assert {j["fold"] for j in first_block} == {0} and {j["seed"] for j in first_block} == {42}
+    assert len({j["config"] for j in first_block}) == 4           # a complete paired block first
+
+
+# ---- fixes from the study risk audit ------------------------------------------
+
+@pytest.mark.parametrize("method", ["zscore", "minmax"])
+def test_patch_with_volume_stats_equals_crop_of_normalised_volume(method):
+    """Training patches must be normalised exactly as inference normalises the
+    whole volume; per-patch statistics used to shift tumour-centred patches."""
+    from src.preprocessing import normalize_volume, channel_stats
+    rng = np.random.RandomState(0)
+    vol = np.zeros((4, 40, 44, 36), np.float32)
+    vol[:, 4:36, 5:40, 3:33] = rng.gamma(2.0, 100.0, (4, 32, 35, 30)) + 1
+    vol[:, 10:18, 12:20, 10:18] *= 4                     # bright "tumour"
+    full = normalize_volume(vol, method)
+    sl = (slice(None), slice(8, 24), slice(10, 26), slice(8, 24))
+    patch = normalize_volume(vol[sl], method, stats=channel_stats(vol))
+    np.testing.assert_allclose(patch, full[sl], rtol=1e-5, atol=1e-5)
+    assert not np.allclose(normalize_volume(vol[sl], method), full[sl], atol=1e-3)
+
+
+def test_channel_stats_marks_empty_channel():
+    from src.preprocessing import channel_stats, normalize_volume
+    vol = np.ones((2, 8, 8, 8), np.float32); vol[1] = 0
+    s = channel_stats(vol)
+    assert np.isfinite(s[0]).all() and np.isnan(s[1]).all()
+    assert (normalize_volume(vol, stats=s)[1] == 0).all()
+
+
+def test_different_seeds_give_independent_patch_streams():
+    """PatchDataset seeds item idx with SeedSequence([seed, idx]). The old
+    RandomState(seed + idx) made seed 43's stream seed 42's shifted by one."""
+    def draws(seed):
+        return [np.random.RandomState(np.random.SeedSequence([seed, idx]).generate_state(4)).randint(50)
+                for idx in range(30)]
+    old = lambda seed: [np.random.RandomState(seed + idx).randint(50) for idx in range(30)]
+    assert old(42)[1:] == old(43)[:-1]                  # the bug, reproduced
+    a, b = draws(42), draws(43)
+    assert a[1:] != b[:-1]
+    assert sum(x == y for x, y in zip(a, b)) < 10
+
+
+def test_folds_use_different_validation_patients():
+    ids = [f"p{i:04d}" for i in range(500)]
+    vals = [set(kfold_split(ids, fold=f)[1]) for f in range(5)]
+    for i in range(5):
+        for j in range(i + 1, 5):
+            assert len(vals[i] & vals[j]) < len(vals[i]) // 2

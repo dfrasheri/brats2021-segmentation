@@ -28,3 +28,7 @@ einops>=0.8          # required by MONAI's Swin-UNETR
 mlflow>=2.12
 
 # Inference service: see requirements-serve.txt. MONAILabel: pip install monailabel
+
+# 3D viewer notebook
+plotly>=5.20
+scikit-image>=0.22

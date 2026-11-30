@@ -23,7 +23,32 @@ def crop_to_brain(img, seg=None, pad=4):
     return (cropped, seg[bb]) if seg is not None else (cropped, None)
 
 
-def normalize_volume(img, method="zscore", clip_percentile=(1, 99)):
+def channel_stats(img, clip_percentile=(1, 99)):
+    """Per-channel normalisation statistics of a whole [C,H,W,D] volume.
+
+    Returns float64 [C,4] = (clip low, clip high, mean, std of clipped brain
+    voxels), computed exactly as normalize_volume does on the full volume. NaN
+    rows mark channels with no brain voxels.
+
+    Training uses these on 128^3 patches so a patch is normalised with the same
+    statistics inference applies to the whole volume. Normalising each patch
+    on its own statistics (the earlier behaviour) shifted tumour-centred
+    patches relative to what the model sees at test time.
+    """
+    out = np.full((img.shape[0], 4), np.nan)
+    for c in range(img.shape[0]):
+        ch = np.asarray(img[c], dtype=np.float32)
+        brain = ch > 0
+        if not brain.any():
+            continue
+        vals = ch[brain]
+        lo, hi = np.percentile(vals, clip_percentile) if clip_percentile else (vals.min(), vals.max())
+        vals = np.clip(vals, lo, hi)
+        out[c] = (lo, hi, vals.mean(), vals.std())
+    return out
+
+
+def normalize_volume(img, method="zscore", clip_percentile=(1, 99), stats=None):
     """Normalise each modality independently.
 
     MRI intensity has no absolute scale - it varies by scanner and sequence - so
@@ -31,6 +56,8 @@ def normalize_volume(img, method="zscore", clip_percentile=(1, 99)):
     comparable. Background stays exactly 0 so it never shifts the statistics.
     """
     out = np.zeros_like(img, dtype=np.float32)
+    if stats is not None:
+        return _normalize_with_stats(img, method, stats, out)
     for c in range(img.shape[0]):
         ch = img[c].astype(np.float32)
         brain = ch > 0
@@ -52,6 +79,27 @@ def normalize_volume(img, method="zscore", clip_percentile=(1, 99)):
         else:
             raise ValueError("unknown normalization: " + str(method))
 
+        ch[~brain] = 0.0
+        out[c] = ch
+    return out
+
+
+def _normalize_with_stats(img, method, stats, out):
+    """normalize_volume with statistics taken from the whole volume (channel_stats)."""
+    for c in range(img.shape[0]):
+        lo, hi, mean, std = stats[c]
+        if not np.isfinite(lo):
+            continue
+        ch = np.asarray(img[c], dtype=np.float32)
+        brain = ch > 0
+        ch = np.clip(ch, np.float32(lo), np.float32(hi))
+        if method == "zscore":
+            ch = (ch - np.float32(mean)) / np.float32(std) if std > 0 else ch - np.float32(mean)
+        elif method == "minmax":
+            rng = np.float32(hi - lo)
+            ch = (ch - np.float32(lo)) / rng if rng > 0 else ch - np.float32(lo)
+        else:
+            raise ValueError("unknown normalization: " + str(method))
         ch[~brain] = 0.0
         out[c] = ch
     return out

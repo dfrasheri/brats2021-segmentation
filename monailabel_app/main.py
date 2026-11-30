@@ -11,7 +11,7 @@ Then in 3D Slicer (MONAILabel extension): connect to http://127.0.0.1:8000,
 Editor, "Submit Label". Corrected masks are written to
 <studies>/labels/final/. Close the loop with
 
-  python scripts/finetune_from_corrections.py --labels ~/monailabel_data/labels/final ...
+  python scripts/finetune_from_corrections.py --checkpoint checkpoints/nnunet_style_best.pt \n      --studies ~/monailabel_data
 
 which fine-tunes on the corrected cases and writes a new checkpoint. The next
 server start serves the improved model.
@@ -54,10 +54,15 @@ class RepoNormalized(MapTransform):
         self.method = method
 
     def __call__(self, data):
+        from monai.data import MetaTensor
         d = dict(data)
         for k in self.keys:
             arr = d[k].cpu().numpy() if torch.is_tensor(d[k]) else np.asarray(d[k])
-            d[k] = torch.as_tensor(normalize_volume(arr, method=self.method))
+            norm = torch.as_tensor(normalize_volume(arr, method=self.method))
+            # Keep the MetaTensor metadata (affine, original_affine, spatial_shape).
+            # Dropping it makes Restored/Writer fall back to an identity affine,
+            # and Slicer then shows the mask flipped and shifted against the scan.
+            d[k] = MetaTensor(norm, meta=d[k].meta) if isinstance(d[k], MetaTensor) else norm
         return d
 
 

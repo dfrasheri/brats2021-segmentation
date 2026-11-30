@@ -75,3 +75,5 @@ CLAUDE.local.md
 mlruns/
 submissions/
 nnunet/predictions_brats/
+predictions/
+results/study_state.json

@@ -56,7 +56,20 @@ def process_one(args):
 
         # Store raw (un-normalised) float16. Normalisation is config-dependent
         # and applied at load time, so one cache serves every configuration.
+        #
+        # float16 tops out at 65504. A few scans are on a very different
+        # intensity scale (BraTS2021_01163 reaches 4.5 million on T2), and a
+        # straight cast turns millions of their voxels into inf, which makes
+        # the training loss NaN whenever that patient is sampled. Both
+        # normalisations (z-score and min-max, percentile clipping included)
+        # are invariant to dividing a channel by a positive constant, so such
+        # channels are scaled down by a power of two with no effect on what
+        # the model sees.
+        mods = [m / 2.0 ** max(0, int(np.ceil(np.log2(m.max() / 32768.0)))) if m.max() > 32768 else m
+                for m in mods]
         img = np.stack(mods, axis=0).astype(np.float16)
+        if not np.isfinite(img).all():
+            raise ValueError("non-finite values after float16 conversion")
         np.save(img_path, img)
         np.save(seg_path, seg)
         return case_id, "ok"

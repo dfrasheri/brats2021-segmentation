@@ -243,3 +243,13 @@ def test_sliding_window_pads_volumes_smaller_than_patch():
                                     overlap=0.5, num_classes=4, amp=False)
 
     assert pred.shape == (16, 16, 16)
+
+
+@pytest.mark.parametrize("method", ["zscore", "minmax"])
+def test_normalisation_is_invariant_to_channel_scale(volume, method):
+    """build_cache.py divides over-bright channels by a power of two so they fit
+    in float16; that is only safe because normalisation ignores the scale."""
+    scaled = volume.copy()
+    scaled[2] = scaled[2] / 64.0
+    np.testing.assert_allclose(normalize_volume(scaled, method=method),
+                               normalize_volume(volume, method=method), rtol=1e-4, atol=1e-5)

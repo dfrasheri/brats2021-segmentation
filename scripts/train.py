@@ -34,6 +34,14 @@ def set_seed(seed):
     torch.cuda.manual_seed_all(seed)
 
 
+def save_atomic(obj, path):
+    """torch.save to a temp file, then rename: a kill mid-write never leaves a
+    truncated checkpoint that looks valid."""
+    tmp = Path(str(path) + ".tmp")
+    torch.save(obj, tmp)
+    tmp.replace(path)
+
+
 def lr_at(step, total, base_lr, warmup):
     """Linear warmup then cosine decay."""
     if step < warmup:
@@ -74,6 +82,7 @@ def main():
                     help="k-fold CV fold index; omit for the original fixed 70/15/15 split")
     ap.add_argument("--n-folds", type=int, default=N_FOLDS)
     ap.add_argument("--mlflow", action="store_true", help="log the run to MLflow")
+    ap.add_argument("--no-cudnn-benchmark", action="store_true")
     args = ap.parse_args()
     if args.fold is not None and not args.tag:
         args.tag = f"_f{args.fold}_s{args.seed}"
@@ -81,6 +90,10 @@ def main():
     cfg = CONFIGS[args.config]
     set_seed(args.seed)
     device = get_device()
+    # Fixed 128^3 patches: let cuDNN pick the fastest convolution kernels once.
+    # Off for models where the chosen kernels' workspace overflows 8 GB VRAM
+    # (measured: SegResNet 2.25 -> ~1 it/s with it on).
+    torch.backends.cudnn.benchmark = not args.no_cudnn_benchmark
     patch = (args.patch,) * 3
 
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
@@ -143,6 +156,7 @@ def main():
     ckpt = CHECKPOINT_DIR / f"{args.config}{args.tag}_best.pt"
     best = -1.0
     running = []
+    nonfinite = consecutive_nonfinite = 0
     t0 = time.time()
     step = 0
 
@@ -166,7 +180,17 @@ def main():
         scaler.step(optimizer)
         scaler.update()
 
-        running.append(loss.item())
+        loss_value = loss.item()
+        if not np.isfinite(loss_value):
+            # GradScaler silently skips these steps; count them and stop if it
+            # keeps happening (the BraTS2021_01163 float16 bug hid this way).
+            nonfinite += 1
+            consecutive_nonfinite += 1
+            if consecutive_nonfinite >= 20 or nonfinite > max(20, args.iters // 100):
+                raise RuntimeError(f"{nonfinite} non-finite losses by step {step}; stopping")
+        else:
+            consecutive_nonfinite = 0
+            running.append(loss_value)
         step += 1
 
         if step % 50 == 0:
@@ -177,8 +201,16 @@ def main():
             print(f"  iter {step}/{args.iters}  loss {mean_loss:.4f}  "
                   f"{step/elapsed:.2f} it/s  elapsed {elapsed/60:.1f}m", flush=True)
 
+        # Long schedules: keep snapshots for a budget curve on the test fold.
+        if args.iters >= 20000 and step in (5000, 10000):
+            torch.save({"model": model.state_dict(), "config": args.config, "settings": cfg,
+                        "iter": step, "fold": args.fold, "seed": args.seed},
+                       CHECKPOINT_DIR / f"{args.config}{args.tag}_it{step}.pt")
+
         if step % args.val_every == 0 or step == args.iters:
             val = quick_validate(model, val_ids, cfg["normalization"], device, args.val_patients)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()     # stop allocator growth spilling past 8 GB VRAM
             mean_dice = float(np.mean(list(val.values())))
             history["val_curve"].append({"iter": step, **val, "mean": mean_dice})
             run.log_metrics({f"val_dice_{k}": v for k, v in val.items()} | {"val_dice_mean": mean_dice},
@@ -186,21 +218,29 @@ def main():
             flag = ""
             if mean_dice > best:
                 best = mean_dice
-                torch.save({"model": model.state_dict(), "config": args.config,
-                            "settings": cfg, "iter": step, "val_mean_dice": best,
-                            "fold": args.fold, "seed": args.seed},
-                           ckpt)
+                save_atomic({"model": model.state_dict(), "config": args.config,
+                             "settings": cfg, "iter": step, "val_mean_dice": best,
+                             "fold": args.fold, "seed": args.seed}, ckpt)
                 flag = "  <- best, saved"
             print(f"  VAL iter {step}  WT {val['WT']:.4f}  TC {val['TC']:.4f}  "
                   f"ET {val['ET']:.4f}  mean {mean_dice:.4f}{flag}", flush=True)
 
+    # Also keep the final weights: "best" is picked on 10 validation patients,
+    # which is noisy, and nnU-Net practice is to report the last checkpoint.
+    save_atomic({"model": model.state_dict(), "config": args.config, "settings": cfg,
+                 "iter": step, "fold": args.fold, "seed": args.seed},
+                CHECKPOINT_DIR / f"{args.config}{args.tag}_last.pt")
+    history["nonfinite_loss_steps"] = nonfinite
+    history["final_grad_scale"] = float(scaler.get_scale()) if scaler.is_enabled() else None
     history["train_minutes"] = (time.time() - t0) / 60
     history["best_val_mean_dice"] = best
     history["checkpoint"] = str(ckpt)
 
     hist_path = LOG_DIR / f"{args.config}{args.tag}_history.json"
-    with open(hist_path, "w") as f:
+    tmp = hist_path.with_suffix(".tmp")
+    with open(tmp, "w") as f:
         json.dump(history, f, indent=2)
+    tmp.replace(hist_path)            # history is what marks a run finished: write it atomically
     run.log_metrics({"best_val_dice_mean": best, "train_minutes": history["train_minutes"]})
     run.log_artifact(hist_path)
     run.end()

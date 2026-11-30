@@ -1,7 +1,9 @@
 """End-to-end predictor for raw, full-size scans.
 
-One class used by the validation-server export, the HTTP API and MONAILabel,
-so all three run exactly the same inference:
+One class used by the validation-server export and the HTTP API, so both run
+exactly the same inference. (The MONAILabel app runs the same network and
+normalisation through MONAI's own sliding window, without the crop, TTA and
+ET suppression steps.)
 
     raw [4,240,240,155] -> crop to brain -> per-model normalisation
     -> sliding window (+ optional mirror TTA) -> soft-vote ensemble
@@ -49,8 +51,11 @@ class Predictor:
         return out
 
 
-def volumes_ml(labels, voxel_volume_ml=0.001):
-    """Region volumes in millilitres (BraTS is resampled to 1 mm^3 = 0.001 ml)."""
+def volumes_ml(labels, voxel_volume_ml=0.001, zooms=None):
+    """Region volumes in millilitres. Pass the NIfTI header zooms (mm) for
+    scans that are not on the BraTS 1 mm^3 grid (1 mm^3 = 0.001 ml)."""
+    if zooms is not None:
+        voxel_volume_ml = float(np.prod(zooms[:3])) / 1000.0
     labels = np.asarray(labels)
     return {"WT": float((labels > 0).sum() * voxel_volume_ml),
             "TC": float(np.isin(labels, (1, 3)).sum() * voxel_volume_ml),

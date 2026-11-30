@@ -81,15 +81,24 @@ def main():
     test_ids = test_ids[:args.limit] if args.limit else test_ids
     final = "ensemble+tta" if len(models) > 1 else f"{next(iter(models))}+tta"
 
-    # 1. Tune the ET threshold on validation patients only.
-    val_probs = [(case_probs(models, img, device), seg)
-                 for img, seg in (load_case(c) for c in val_ids)]
+    # 1. On validation patients only: tune the ET threshold, and pick the
+    # reference single model. Only label maps are kept (not probabilities,
+    # which would be ~6 GB for 3 models x 20 cases).
+    val_final, val_single = [], {m: [] for m in models}
+    for c in val_ids:
+        img, seg = load_case(c)
+        preds = variants(case_probs(models, img, device), 0)
+        val_final.append((preds[final], seg))
+        for m in models:
+            r = evaluate_segmentation(preds[m], seg, compute_hd95=False)
+            val_single[m].append(np.mean([r[k]["dice"] for k in REGIONS]))
+    ref = max(val_single, key=lambda m: np.mean(val_single[m]))
+    print(f"reference model (best on validation): {ref}", flush=True)
     tuning = {}
     for t in ET_GRID:
         scores = []
-        for probs, seg in val_probs:
-            pred = variants(probs, t)[f"{final}+pp"]
-            r = evaluate_segmentation(pred, seg, compute_hd95=False)
+        for pred, seg in val_final:
+            r = evaluate_segmentation(postprocess(pred, et_min_total=t), seg, compute_hd95=False)
             scores.append(np.mean([r[k]["dice"] for k in REGIONS]))
         tuning[t] = float(np.mean(scores))
         print(f"  val ET threshold {t:>5}: mean Dice {tuning[t]:.4f}", flush=True)
@@ -109,20 +118,25 @@ def main():
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     df.to_csv(RESULTS_DIR / "postproc_per_case.csv", index=False)
 
-    # 3. Paired comparison against the best single model (by mean test Dice of the plain models).
+    # 3. Paired comparison against the reference model chosen on validation.
+    # p-values are uncorrected; with ~10 variants x 3 regions, read them with a
+    # Bonferroni threshold (reported) rather than 0.05.
     means = df.groupby("variant")[[f"{r}_dice" for r in REGIONS]].mean()
-    singles = [m for m in models if m in means.index]
-    ref = means.loc[singles].mean(axis=1).idxmax()
+    n_tests = (len(means.index) - 1) * len(REGIONS)
     piv = {r: df.pivot(index="case_id", columns="variant", values=f"{r}_dice") for r in REGIONS}
     summary = {"et_threshold": et_min, "et_tuning_val": tuning, "reference": ref,
-               "n_test": len(test_ids), "variants": {}}
+               "n_test": len(test_ids), "bonferroni_alpha": 0.05 / max(1, n_tests),
+               "hd95_note": "HD95 is undefined when exactly one mask is empty; hd95_n counts "
+                            "the cases in each mean, which differ between variants",
+               "variants": {}}
     for v in means.index:
         entry = {}
         for r in REGIONS:
             d = (piv[r][v] - piv[r][ref]).dropna()
             p = float(wilcoxon(d).pvalue) if v != ref and (d != 0).any() else None
             entry[r] = {"dice": float(piv[r][v].mean()), "delta_vs_ref": float(d.mean()),
-                        "wilcoxon_p": p, "hd95": float(df[df.variant == v][f"{r}_hd95"].mean())}
+                        "wilcoxon_p": p, "hd95": float(df[df.variant == v][f"{r}_hd95"].mean()),
+                        "hd95_n": int(df[df.variant == v][f"{r}_hd95"].notna().sum())}
         summary["variants"][v] = entry
         print(f"{v:<28} " + "  ".join(
             f"{r} {entry[r]['dice']:.4f} ({entry[r]['delta_vs_ref']:+.4f})" for r in REGIONS))

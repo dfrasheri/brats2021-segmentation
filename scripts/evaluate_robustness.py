@@ -112,11 +112,20 @@ def main():
                "entropy": case_uncertainty(ent, pred), "mutual_info": case_uncertainty(mi, pred),
                **{f"{r}_dice": res[r]["dice"] for r in REGIONS}}
         rows.append(row)
-        kept.append((case_id, img, seg, pred, ent, res["WT"]["dice"]))
-        kept = sorted(kept, key=lambda k: k[-1])
-        kept = kept[:args.save_maps] + kept[-args.save_maps:] if len(kept) > 2 * args.save_maps else kept
+        if args.save_maps > 0:
+            kept.append((case_id, img, seg, pred, ent, res["WT"]["dice"]))
+            kept = sorted(kept, key=lambda k: k[-1])
+            if len(kept) > 2 * args.save_maps:
+                kept = kept[:args.save_maps] + kept[-args.save_maps:]
 
         if not args.no_dropout_test:
+            # Missing-sequence runs are single-pass, so they are compared with a
+            # single-pass full-input baseline ("all_plain"), not with the TTA
+            # result above; otherwise the drop would mix in the loss of TTA.
+            p = sliding_window_probs(model, normalize_volume(img, norm), device=device)
+            r2 = evaluate_segmentation(p.argmax(0).astype(np.uint8), seg, compute_hd95=False)
+            rows.append({"case_id": case_id, "condition": "all_plain",
+                         **{f"{r}_dice": r2[r]["dice"] for r in REGIONS}})
             for m in MODALITIES:
                 for fill in ("zero", "mean"):
                     p = sliding_window_probs(model, normalize_volume(drop_modality(img, m, fill), norm),

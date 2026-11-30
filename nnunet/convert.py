@@ -114,6 +114,9 @@ def import_predictions(args):
     # Inside an nnU-Net results folder, only fold_*/validation/ holds predictions.
     if any(p.parent.name == "validation" for p in files):
         files = [p for p in files if p.parent.name == "validation"]
+        # Fold 5 (the README split) re-predicts patients that folds 0-4 already
+        # cover; flattening both into one folder would overwrite CV predictions.
+        files = [p for p in files if p.parent.parent.name != "fold_5"]
     for p in files:
         nii = nib.load(str(p))
         seg = nnunet_to_brats(np.asanyarray(nii.dataobj).astype(np.uint8))

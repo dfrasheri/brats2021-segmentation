@@ -14,6 +14,7 @@ Configuration (environment):
 
 Research software. Not a medical device; outputs must not be used for diagnosis.
 """
+import asyncio
 import gzip
 import os
 import sys
@@ -27,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
 
 from src.config import MODALITIES, get_device
 from src.nifti_io import load_volumes, to_challenge_labels
@@ -36,6 +38,9 @@ DISCLAIMER = "Research use only. Not a medical device. Not for diagnosis or trea
 MAX_UPLOAD_MB = 200
 
 _state = {}
+# Inference is CPU/GPU-bound and memory-heavy: run it off the event loop so
+# /health keeps answering, but one request at a time.
+_predict_lock = asyncio.Lock()
 
 
 @asynccontextmanager
@@ -97,8 +102,13 @@ async def predict(flair: UploadFile = File(...), t1: UploadFile = File(...),
 
     if img.ndim != 4 or img.shape[0] != 4:
         raise HTTPException(400, f"expected four 3D volumes, got shape {img.shape}")
-    res = get_predictor().predict(img)
-    vols = volumes_ml(res["labels"])
+    if not np.isfinite(img).all():
+        raise HTTPException(400, "inputs contain NaN or infinite values")
+    if not (img[0] > 0).any():
+        raise HTTPException(400, "flair volume is empty (no voxels > 0)")
+    async with _predict_lock:
+        res = await run_in_threadpool(get_predictor().predict, img)
+    vols = volumes_ml(res["labels"], zooms=header.get_zooms())
 
     if output == "json":
         return {"volumes_ml": vols, "seconds": round(res["seconds"], 2),

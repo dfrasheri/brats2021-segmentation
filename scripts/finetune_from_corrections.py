@@ -79,20 +79,27 @@ def main():
     loader = DataLoader(ds, batch_size=2, num_workers=2, drop_last=True)
     crit = build_loss(cfg["loss"], NUM_CLASSES, cfg["deep_supervision"])
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
 
     for step, (x, y) in enumerate(itertools.islice(loader, args.iters), 1):
         x, y = x.to(device), y.to(device)
         opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", enabled=device.type == "cuda"):
             loss = crit(model(x), y)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 12.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         if step % 50 == 0:
             print(f"  step {step}/{args.iters} loss {loss.item():.4f}", flush=True)
 
     base = Path(args.checkpoint).stem.replace("_best", "")
-    version = 1 + len(list(CHECKPOINT_DIR.glob(f"{base}_corrected_v*.pt")))
+    # Next version = highest existing + 1, so deleting an old one never
+    # causes an overwrite.
+    existing = [int(p.stem.rsplit("_v", 1)[1]) for p in CHECKPOINT_DIR.glob(f"{base}_corrected_v*.pt")
+                if p.stem.rsplit("_v", 1)[1].isdigit()]
+    version = 1 + max(existing, default=0)
     out = CHECKPOINT_DIR / f"{base}_corrected_v{version}.pt"
     torch.save({"model": model.state_dict(), "settings": cfg, "config": base,
                 "finetuned_from": str(args.checkpoint), "corrected_cases": corrected}, out)
